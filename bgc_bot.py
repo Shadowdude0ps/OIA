@@ -130,10 +130,10 @@ async def get_friends(uid, errors):
     return None
 
 async def federal_groups(errors):
-    """Main federal groups plus their Roblox allies."""
-    ids, complete = set(), True
+    """Roblox allies of the main group(s). The main groups themselves do not count."""
+    ids, mains, complete = set(), set(), True
     for row in run("SELECT id FROM groups_list WHERE kind='federal'"):
-        ids.add(row["id"])
+        mains.add(row["id"])
         start = 0
         for _ in range(20):
             d = await api(f"https://groups.roblox.com/v1/groups/{row['id']}/relationships/allies"
@@ -146,7 +146,7 @@ async def federal_groups(errors):
             if not d["relatedGroups"] or nxt <= start or nxt >= d.get("totalGroupCount", 0):
                 break
             start = nxt
-    return ids, complete
+    return ids - mains, complete
 
 async def profile(uid):
     errors = []
@@ -185,12 +185,12 @@ def assess(uid, p):
     for g in p["groups"]:
         gid, gname, rank = g["group"]["id"], g["group"]["name"], g["role"]["name"]
         row = listed.get(gid)
-        federal = gid in p.get("federal", ())
+        federal = gid in p.get("federal", ()) and not (row and row["kind"] == "exclude")
         if federal and (not row or row["kind"] in ("cleared", "federal")) and not any(
                 w in rank.lower() for w in ("suspend", "blacklist", "banned", "terminat",
                                             "citizen", "civilian", "visitor", "tourist")):
             p["employed"] = True
-        if not row:
+        if not row or row["kind"] in ("exclude", "federal"):
             lines.append(f"{'🦅' if federal else '▫️'} **{rank}** of {link(gid, gname)} ({gid})")
             continue
         if row["kind"] == "flag":
@@ -385,8 +385,8 @@ async def watch_remove(i: discord.Interaction, username: str):
     await audit(i, f"watchlist remove {name} ({uid})")
     await i.followup.send(f"Removed {name}.", ephemeral=True)
 
-@command("set", "Flag, watch, clear, federal or remove (ID or link)", groups)
-@app_commands.choices(kind=[app_commands.Choice(name=n, value=n) for n in ("flag", "watch", "cleared", "federal", "remove")])
+@command("set", "Flag, watch, clear, federal, exclude or remove (ID or link)", groups)
+@app_commands.choices(kind=[app_commands.Choice(name=n, value=n) for n in ("flag", "watch", "cleared", "federal", "exclude", "remove")])
 async def group_set(i: discord.Interaction, group: str, kind: str, reason: str = ""):
     if not await allowed(i, 2): return
     found = re.search(r"(?:groups|communities)/(\d{1,18})|^\s*(\d{1,18})\s*$", group)
@@ -499,7 +499,7 @@ async def group_list(i: discord.Interaction):
         names.update({g["id"]: g["name"] for g in d["data"]} if d else {})
     await audit(i, "group list")
     await show(i, f"Groups ({len(rows)})",
-               [f"{dict(flag='🚩', watch='👁️', federal='🦅').get(r['kind'], '✅')} {link(r['id'], names.get(r['id'], 'Unknown'))} ({r['id']}) {r['reason']}"
+               [f"{dict(flag='🚩', watch='👁️', federal='🦅', exclude='⛔').get(r['kind'], '✅')} {link(r['id'], names.get(r['id'], 'Unknown'))} ({r['id']}) {r['reason']}"
                 for r in rows] or ["Empty."])
 
 @command("list", "All clearances, soonest expiry first", clear)
