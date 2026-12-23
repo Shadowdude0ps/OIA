@@ -158,7 +158,7 @@ async def profile(uid):
         get_friends(uid, errors),
         api(f"https://apis.roblox.com/cloud/v2/users/{uid}/inventory-items?maxPageSize=10",
             optional=True, errors=errors),
-        api(f"https://badges.roblox.com/v1/users/{uid}/badges?limit=100", optional=True),
+        api(badge_url(uid), optional=True),
         api(f"https://users.roblox.com/v1/users/{uid}/username-history?limit=50", optional=True))
     federal, federal_ok = await federal_groups(errors)
     created = datetime.fromisoformat(info["created"][:19]).replace(tzinfo=timezone.utc)
@@ -166,36 +166,34 @@ async def profile(uid):
         age=(datetime.now(timezone.utc) - created).days, banned=info["isBanned"],
         groups=groups["data"], friends=friends or set(), friends_known=friends is not None, errors=errors, federal=federal, federal_ok=federal_ok,
         inv=None if inv is None else True,  # a refusal could be privacy or the key
-        badges=None if badges is None else len(badges["data"]),
+        badges=None if badges is None else len(badges.get("inventoryItems", [])),
         names=None if history is None else len(history["data"]))
 
 # ---------- Badges ----------
+def badge_url(uid, token=""):
+    return (f"https://apis.roblox.com/cloud/v2/users/{uid}/inventory-items"
+            f"?filter=badges%3Dtrue&maxPageSize=100&pageToken={quote(token, safe='')}")
+
 async def badge_history(uid, errors):
-    """Returns (badge count, award dates, capped). Reads at most the newest 1000."""
-    base = f"https://badges.roblox.com/v1/users/{uid}/badges"
-    ids, cursor = [], ""
-    for _ in range(10):
-        d = await api(f"{base}?limit=100&sortOrder=Desc&cursor={quote(cursor)}", optional=True, errors=errors)
+    """Returns (badge count, award dates, capped). Reads at most 2000."""
+    count, dates, token = 0, [], ""
+    for _ in range(20):
+        d = await api(badge_url(uid, token), optional=True, errors=errors)
         if d is None:
             return None, [], False
-        ids += [x["id"] for x in d["data"]]
-        cursor = d.get("nextPageCursor")
-        if not cursor:
-            break
-    dates = []
-    for k in range(0, len(ids), 100):
-        d = await api(f"{base}/awarded-dates?badgeIds={','.join(map(str, ids[k:k+100]))}",
-                      optional=True, errors=errors)
-        if d is None:
-            break
-        dates += [datetime.fromisoformat(x["awardedDate"][:19]) for x in d["data"]]
-    return len(ids), sorted(dates), bool(cursor)
+        items = d.get("inventoryItems", [])
+        count += len(items)
+        dates += [datetime.fromisoformat(x["addTime"][:19]) for x in items if x.get("addTime")]
+        token = d.get("nextPageToken")
+        if not token or not items:
+            return count, sorted(dates), False
+    return count, sorted(dates), True
 
 def badge_chart(name, dates, capped):
     fig = Figure(figsize=(8, 4), layout="constrained")
     ax = fig.subplots()
     ax.step(dates, range(1, len(dates) + 1), where="post")
-    ax.set_title(f"{name}: badges over time" + (" (newest 1000 only)" if capped else ""))
+    ax.set_title(f"{name}: badges over time" + (" (first 2000 read)" if capped else ""))
     ax.set_ylabel("Badges")
     ax.grid(alpha=0.3)
     fig.autofmt_xdate()
