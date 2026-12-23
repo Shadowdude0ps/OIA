@@ -99,6 +99,9 @@ async def api(url, body=None, optional=False, errors=None):
                 await asyncio.sleep(2 ** attempt * 2)
                 print("Roblox 429 (rate limited):", url, flush=True)
                 continue
+            if r.status >= 500 and attempt < 2:  # Roblox is briefly unavailable
+                await asyncio.sleep(2 ** attempt * 2)
+                continue
             if r.status == 200:
                 return await r.json()
             detail = " ".join((await r.text()).split())[:150]
@@ -195,6 +198,7 @@ def badge_chart(name, dates, capped):
     ax.step(dates, range(1, len(dates) + 1), where="post")
     ax.set_title(f"{name}: badges over time" + (" (first 2000 read)" if capped else ""))
     ax.set_ylabel("Badges")
+    ax.set_xlim(right=datetime.now(timezone.utc).replace(tzinfo=None))  # end at today
     ax.grid(alpha=0.3)
     fig.autofmt_xdate()
     out = io.BytesIO()
