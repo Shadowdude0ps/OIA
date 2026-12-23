@@ -84,17 +84,21 @@ def is_director(i):
 
 # ---------- Roblox ----------
 async def api(url, body=None, optional=False):
+    status = "no response"
     for attempt in range(3):
         async with bot.http_session.request("POST" if body else "GET", url, json=body) as r:
+            status = r.status
             if r.status == 429:
                 await asyncio.sleep(2 ** attempt * 2)
+                print("Roblox 429 (rate limited):", url, flush=True)
                 continue
             if r.status == 200:
                 return await r.json()
+            print(f"Roblox {r.status}: {url} {(await r.text())[:200]}", flush=True)
             break
     if optional:
         return None  # unknown, never treated as zero
-    raise RuntimeError("Roblox lookup failed, try again shortly. No result was produced.")
+    raise RuntimeError(f"Roblox lookup failed (code {status} from {url.split('?')[0][8:]}). No result was produced.")
 
 async def find(username):
     d = await api("https://users.roblox.com/v1/usernames/users",
@@ -107,14 +111,14 @@ async def profile(uid):
     info, groups, friends, inv, badges, history = await asyncio.gather(
         api(f"https://users.roblox.com/v1/users/{uid}"),
         api(f"https://groups.roblox.com/v2/users/{uid}/groups/roles"),
-        api(f"https://friends.roblox.com/v1/users/{uid}/friends"),
+        api(f"https://friends.roblox.com/v1/users/{uid}/friends", optional=True),
         api(f"https://inventory.roblox.com/v1/users/{uid}/can-view-inventory", optional=True),
         api(f"https://badges.roblox.com/v1/users/{uid}/badges?limit=100", optional=True),
         api(f"https://users.roblox.com/v1/users/{uid}/username-history?limit=50", optional=True))
     created = datetime.fromisoformat(info["created"][:19]).replace(tzinfo=timezone.utc)
     return dict(
         age=(datetime.now(timezone.utc) - created).days, banned=info["isBanned"],
-        groups=groups["data"], friends={f["id"] for f in friends["data"]},
+        groups=groups["data"], friends={f["id"] for f in friends["data"]} if friends else set(), friends_known=friends is not None,
         inv=None if inv is None else inv["canView"],
         badges=None if badges is None else len(badges["data"]),
         names=None if history is None else len(history["data"]))
@@ -151,6 +155,8 @@ def assess(uid, p):
     if bad_friends:
         add(min(15, 5 * len(bad_friends)),
             "Friends with watchlisted ID(s): " + ", ".join(map(str, bad_friends[:10])))
+    if not p.get("friends_known", True):
+        add(0, "Friend list could NOT be checked")
     if p["banned"]:
         add(20, "Account is banned by Roblox")
         blockers.append("banned account")
@@ -162,7 +168,7 @@ def assess(uid, p):
 
     if p["age"] < 180:
         add(20 if p["age"] < 30 else 10, f"Account is only {p['age']} days old", alts)
-    if len(p["friends"]) < 10:
+    if p.get("friends_known", True) and len(p["friends"]) < 10:
         add(8, f"Only {len(p['friends'])} friends", alts)
     if p["badges"] is not None and p["badges"] < 10:
         add(8, f"Only {p['badges']} badges", alts)
@@ -285,6 +291,7 @@ async def compare(i: discord.Interaction, first: str, second: str):
     mutual = sorted(x["friends"] & y["friends"])
     await audit(i, f"compare {an} ({a}) with {bn} ({b})")
     await show(i, f"{an} vs {bn}", [
+        *([] if x["friends_known"] and y["friends_known"] else ["⚠️ Friend data incomplete: a list could not be read."]),
         f"Friends with each other: {'Yes' if b in x['friends'] else 'No'}",
         f"Account age (days): {x['age']} / {y['age']}",
         f"Mutual friends: {len(mutual)}",
