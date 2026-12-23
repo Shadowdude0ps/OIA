@@ -88,10 +88,10 @@ def is_director(i):
 
 # ---------- Roblox ----------
 async def api(url, body=None, optional=False, errors=None):
-    status = "no response"
+    status, detail = "no response", ""
     key = os.environ.get("ROBLOX_API_KEY")
     headers = {"x-api-key": key} if key and url.startswith(
-        ("https://friends.roblox.com/", "https://inventory.roblox.com/")) else {}
+        ("https://friends.roblox.com/", "https://badges.roblox.com/", "https://apis.roblox.com/")) else {}
     for attempt in range(3):
         async with bot.http_session.request("POST" if body else "GET", url, json=body, headers=headers) as r:
             status = r.status
@@ -101,11 +101,12 @@ async def api(url, body=None, optional=False, errors=None):
                 continue
             if r.status == 200:
                 return await r.json()
-            print(f"Roblox {r.status}: {url} {(await r.text())[:200]}", flush=True)
+            detail = " ".join((await r.text()).split())[:150]
+            print(f"Roblox {r.status}: {url} {detail}", flush=True)
             break
     if optional:
         if errors is not None:
-            errors.append(f"{url.split('?')[0][8:]} (code {status})")
+            errors.append(f"{url.split('?')[0][8:]} (code {status}) {detail}")
         return None  # unknown, never treated as zero
     raise RuntimeError(f"Roblox lookup failed (code {status} from {url.split('?')[0][8:]}). No result was produced.")
 
@@ -155,7 +156,8 @@ async def profile(uid):
         api(f"https://users.roblox.com/v1/users/{uid}"),
         api(f"https://groups.roblox.com/v2/users/{uid}/groups/roles"),
         get_friends(uid, errors),
-        api(f"https://inventory.roblox.com/v1/users/{uid}/can-view-inventory", optional=True, errors=errors),
+        api(f"https://apis.roblox.com/cloud/v2/users/{uid}/inventory-items?maxPageSize=10",
+            optional=True, errors=errors),
         api(f"https://badges.roblox.com/v1/users/{uid}/badges?limit=100", optional=True),
         api(f"https://users.roblox.com/v1/users/{uid}/username-history?limit=50", optional=True))
     federal, federal_ok = await federal_groups(errors)
@@ -163,7 +165,7 @@ async def profile(uid):
     return dict(
         age=(datetime.now(timezone.utc) - created).days, banned=info["isBanned"],
         groups=groups["data"], friends=friends or set(), friends_known=friends is not None, errors=errors, federal=federal, federal_ok=federal_ok,
-        inv=None if inv is None else inv["canView"],
+        inv=None if inv is None else True,  # a refusal could be privacy or the key
         badges=None if badges is None else len(badges["data"]),
         names=None if history is None else len(history["data"]))
 
