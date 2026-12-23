@@ -1,3 +1,4 @@
 discord.py
 aiohttp
 psycopg[binary]
+matplotlib
