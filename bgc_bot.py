@@ -1,7 +1,7 @@
 """Roblox background check bot.  pip install -r requirements.txt
 Environment variables: DISCORD_TOKEN, GUILD_ID, AUDIT_KEY (long random text),
 DATABASE_URL (Postgres connection string)."""
-import asyncio, hashlib, hmac, os, re, time
+import asyncio, hashlib, hmac, io, os, re, time
 from datetime import datetime, timezone
 
 from urllib.parse import quote
@@ -9,6 +9,7 @@ from urllib.parse import quote
 import aiohttp, discord, psycopg
 from aiohttp import web
 from psycopg.rows import dict_row
+from matplotlib.figure import Figure
 from discord import app_commands
 from discord.ext import tasks
 
@@ -165,6 +166,41 @@ async def profile(uid):
         inv=None if inv is None else inv["canView"],
         badges=None if badges is None else len(badges["data"]),
         names=None if history is None else len(history["data"]))
+
+# ---------- Badges ----------
+async def badge_history(uid, errors):
+    """Returns (badge count, award dates, capped). Reads at most the newest 1000."""
+    base = f"https://badges.roblox.com/v1/users/{uid}/badges"
+    ids, cursor = [], ""
+    for _ in range(10):
+        d = await api(f"{base}?limit=100&sortOrder=Desc&cursor={quote(cursor)}", optional=True, errors=errors)
+        if d is None:
+            return None, [], False
+        ids += [x["id"] for x in d["data"]]
+        cursor = d.get("nextPageCursor")
+        if not cursor:
+            break
+    dates = []
+    for k in range(0, len(ids), 100):
+        d = await api(f"{base}/awarded-dates?badgeIds={','.join(map(str, ids[k:k+100]))}",
+                      optional=True, errors=errors)
+        if d is None:
+            break
+        dates += [datetime.fromisoformat(x["awardedDate"][:19]) for x in d["data"]]
+    return len(ids), sorted(dates), bool(cursor)
+
+def badge_chart(name, dates, capped):
+    fig = Figure(figsize=(8, 4), layout="constrained")
+    ax = fig.subplots()
+    ax.step(dates, range(1, len(dates) + 1), where="post")
+    ax.set_title(f"{name}: badges over time" + (" (newest 1000 only)" if capped else ""))
+    ax.set_ylabel("Badges")
+    ax.grid(alpha=0.3)
+    fig.autofmt_xdate()
+    out = io.BytesIO()
+    fig.savefig(out, format="png", dpi=120)
+    out.seek(0)
+    return out
 
 # ---------- Scoring ----------
 def link(gid, name):
@@ -337,6 +373,8 @@ async def bgc(i: discord.Interaction, username: str):
     p = await profile(uid)
     score, level, why, alts, lines, blockers = assess(uid, p)
     suspended = suspend_if_needed(uid, blockers)
+    errors = []
+    count, dates, capped = await badge_history(uid, errors)
     await audit(i, f"bgc {name} ({uid}) score={score}" + (" clearance SUSPENDED" if suspended else ""))
     bar = "█" * (score // 10) + "░" * (10 - score // 10)
     status = ("🦅 **EMPLOYED BY THE FEDERAL GOVERNMENT**" if p.get("employed") else
@@ -345,8 +383,16 @@ async def bgc(i: discord.Interaction, username: str):
     out += [f"🚩 +{p} {t}" for p, t in why] or ["✅ No flag or requirement issues."]
     out += ["", "**Possible alt signals** (manual review, not proof)"]
     out += [f"🔎 +{p} {t}" for p, t in alts] or ["None found."]
+    out += ["", "**Badges**",
+            "⚠️ Could NOT be checked" if count is None else f"{count}{'+' if capped else ''} badges"]
+    out += [f"⚠️ Failed request: {e}" for e in dict.fromkeys(errors)]
+    if count and len(dates) < count:
+        out.append(f"⚠️ Graph dates incomplete: {len(dates)} of {count}")
     out += ["", "**Clearance**", clearance_text(uid), "", "**Groups**"] + (sorted(lines, key=lambda x: x.startswith("▫️")) or ["No groups."])
     await show(i, f"Background Check: {name}", out, 0xED4245 if blockers or any(t.startswith("FRIEND ON") for _, t in why) else 0x57F287)
+    if dates:
+        image = await asyncio.to_thread(badge_chart, name, dates, capped)
+        await i.followup.send(file=discord.File(image, "badges.png"), ephemeral=True)
 
 @command("compare", "Compare two Roblox users")
 async def compare(i: discord.Interaction, first: str, second: str):
