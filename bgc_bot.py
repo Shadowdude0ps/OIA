@@ -1,7 +1,7 @@
 """Roblox background check bot.  pip install -r requirements.txt
 Environment variables: DISCORD_TOKEN, GUILD_ID, AUDIT_KEY (long random text),
 DATABASE_URL (Postgres connection string)."""
-import asyncio, hashlib, hmac, os, time
+import asyncio, hashlib, hmac, os, re, time
 from datetime import datetime, timezone
 
 from urllib.parse import quote
@@ -43,6 +43,7 @@ for table in (
     " status TEXT, by_id BIGINT, warned INT DEFAULT 0)",
     "audit(n BIGINT PRIMARY KEY, ts BIGINT, actor BIGINT, action TEXT, hash TEXT)"):
     run("CREATE TABLE IF NOT EXISTS " + table)
+run("ALTER TABLE users_flag ADD COLUMN IF NOT EXISTS name TEXT")
 
 def cfg(key):
     r = run("SELECT v FROM config WHERE k=?", key)
@@ -146,6 +147,10 @@ async def profile(uid):
         names=None if history is None else len(history["data"]))
 
 # ---------- Scoring ----------
+def link(gid, name):
+    name = name.replace("[", "(").replace("]", ")")  # square brackets break Discord links
+    return f"[{name}](https://www.roblox.com/communities/{gid})"
+
 def assess(uid, p):
     why, alts, lines, blockers = [], [], [], []
     def add(points, text, bucket=why):
@@ -156,28 +161,36 @@ def assess(uid, p):
         add(60, f"Directly watchlisted: {direct[0]['reason']}")
         blockers.append("watchlisted")
     listed = {r["id"]: r for r in run("SELECT * FROM groups_list")}
-    flagged_points = 0
+    flagged_points = watched_points = 0
     for g in p["groups"]:
         gid, gname, rank = g["group"]["id"], g["group"]["name"], g["role"]["name"]
         row = listed.get(gid)
         if not row:
-            lines.append(f"▫️ **{rank}** of **{gname}** ({gid})")
+            lines.append(f"▫️ **{rank}** of {link(gid, gname)} ({gid})")
             continue
         if row["kind"] == "flag":
             pts = min(20, 50 - flagged_points)
             flagged_points += pts
-            add(pts, f"{rank} in flagged group {gname}: {row['reason']}")
+            add(pts, f"{rank} in flagged group {link(gid, gname)}: {row['reason']}")
             blockers.append(f"flagged group {gname}")
+            lines.append(f"🚩 **{rank}** of flagged group {link(gid, gname)} ({gid})")
+        elif row["kind"] == "watch":
+            pts = min(10, 20 - watched_points)
+            watched_points += pts
+            add(pts, f"{rank} in watchlisted group {link(gid, gname)}: {row['reason']}")
+            lines.append(f"👁️ **{rank}** of watchlisted group {link(gid, gname)} ({gid})")
         else:
             bad = any(w in rank.lower() for w in ("suspend", "blacklist", "banned", "terminat"))
-            lines.append(f"{'⚠️' if bad else '✅'} **{rank}** of cleared group **{gname}** ({gid})")
+            lines.append(f"{'⚠️' if bad else '✅'} **{rank}** of cleared group {link(gid, gname)} ({gid})")
             if bad:
                 add(10, f"Disciplinary rank '{rank}' in {gname}")
 
-    bad_friends = [r["id"] for r in run("SELECT id FROM users_flag") if r["id"] in p["friends"]]
-    if bad_friends:
-        add(min(15, 5 * len(bad_friends)),
-            "Friends with watchlisted ID(s): " + ", ".join(map(str, bad_friends[:10])))
+    bad_friends = [r for r in run("SELECT * FROM users_flag") if r["id"] in p["friends"]]
+    for k, r in enumerate(bad_friends[:10]):
+        add(5 if k < 3 else 0, f"FRIEND ON WATCHLIST: [{r['name'] or r['id']}]"
+            f"(https://www.roblox.com/users/{r['id']}/profile): {r['reason']}")
+    if len(bad_friends) > 10:
+        add(0, f"FRIEND ON WATCHLIST: {len(bad_friends) - 10} more not shown")
     if not p.get("friends_known", True):
         add(0, "Friend list could NOT be checked")
     if p["inv"] is None:
@@ -305,7 +318,7 @@ async def bgc(i: discord.Interaction, username: str):
     out += ["", "**Possible alt signals** (manual review, not proof)"]
     out += [f"🔎 +{p} {t}" for p, t in alts] or ["None found."]
     out += ["", "**Clearance**", clearance_text(uid), "", "**Groups**"] + (sorted(lines, key=lambda x: x.startswith("▫️")) or ["No groups."])
-    await show(i, f"Background Check: {name}", out, 0xED4245 if blockers else 0x57F287)
+    await show(i, f"Background Check: {name}", out, 0xED4245 if blockers or any(t.startswith("FRIEND ON") for _, t in why) else 0x57F287)
 
 @command("compare", "Compare two Roblox users")
 async def compare(i: discord.Interaction, first: str, second: str):
@@ -330,7 +343,8 @@ async def compare(i: discord.Interaction, first: str, second: str):
 async def watch_add(i: discord.Interaction, username: str, reason: app_commands.Range[str, 3, 200]):
     if not await allowed(i, 2): return
     uid, name = await find(username)
-    run("INSERT INTO users_flag VALUES(?,?) ON CONFLICT (id) DO UPDATE SET reason=EXCLUDED.reason", uid, reason)
+    run("INSERT INTO users_flag VALUES(?,?,?) ON CONFLICT (id) DO UPDATE SET reason=EXCLUDED.reason, name=EXCLUDED.name",
+        uid, reason, name)
     suspend_if_needed(uid, ["watchlisted"])
     await audit(i, f"watchlist add {name} ({uid}): {reason}")
     await i.followup.send(f"🚩 {name} added.", ephemeral=True)
@@ -343,12 +357,14 @@ async def watch_remove(i: discord.Interaction, username: str):
     await audit(i, f"watchlist remove {name} ({uid})")
     await i.followup.send(f"Removed {name}.", ephemeral=True)
 
-@command("set", "Mark a group as flagged, cleared or remove it", groups)
-@app_commands.choices(kind=[app_commands.Choice(name=n, value=n) for n in ("flag", "cleared", "remove")])
-async def group_set(i: discord.Interaction, group_id: str, kind: str, reason: str = ""):
+@command("set", "Flag, watchlist, clear or remove a group (ID or link)", groups)
+@app_commands.choices(kind=[app_commands.Choice(name=n, value=n) for n in ("flag", "watch", "cleared", "remove")])
+async def group_set(i: discord.Interaction, group: str, kind: str, reason: str = ""):
     if not await allowed(i, 2): return
-    if not group_id.isdigit():
-        return await i.followup.send("Group ID must be a number.", ephemeral=True)
+    found = re.search(r"(?:groups|communities)/(\d{1,18})|^\s*(\d{1,18})\s*$", group)
+    if not found:
+        return await i.followup.send("Enter a group ID or group link.", ephemeral=True)
+    group_id = found.group(1) or found.group(2)
     if kind == "remove":
         run("DELETE FROM groups_list WHERE id=?", int(group_id))
     else:
@@ -455,7 +471,7 @@ async def group_list(i: discord.Interaction):
         names.update({g["id"]: g["name"] for g in d["data"]} if d else {})
     await audit(i, "group list")
     await show(i, f"Groups ({len(rows)})",
-               [f"{'🚩' if r['kind'] == 'flag' else '✅'} **{names.get(r['id'], 'Unknown')}** ({r['id']}) {r['reason']}"
+               [f"{dict(flag='🚩', watch='👁️').get(r['kind'], '✅')} {link(r['id'], names.get(r['id'], 'Unknown'))} ({r['id']}) {r['reason']}"
                 for r in rows] or ["Empty."])
 
 @command("list", "All clearances, soonest expiry first", clear)
