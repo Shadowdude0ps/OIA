@@ -129,6 +129,25 @@ async def get_friends(uid, errors):
     errors.append("friend list too long to read fully")
     return None
 
+async def federal_groups(errors):
+    """Main federal groups plus their Roblox allies."""
+    ids, complete = set(), True
+    for row in run("SELECT id FROM groups_list WHERE kind='federal'"):
+        ids.add(row["id"])
+        start = 0
+        for _ in range(20):
+            d = await api(f"https://groups.roblox.com/v1/groups/{row['id']}/relationships/allies"
+                          f"?startRowIndex={start}&maxRows=100", optional=True, errors=errors)
+            if d is None:
+                complete = False
+                break
+            ids.update(g["id"] for g in d["relatedGroups"])
+            nxt = d.get("nextRowIndex", 0)
+            if not d["relatedGroups"] or nxt <= start or nxt >= d.get("totalGroupCount", 0):
+                break
+            start = nxt
+    return ids, complete
+
 async def profile(uid):
     errors = []
     info, groups, friends, inv, badges, history = await asyncio.gather(
@@ -138,10 +157,11 @@ async def profile(uid):
         api(f"https://inventory.roblox.com/v1/users/{uid}/can-view-inventory", optional=True, errors=errors),
         api(f"https://badges.roblox.com/v1/users/{uid}/badges?limit=100", optional=True),
         api(f"https://users.roblox.com/v1/users/{uid}/username-history?limit=50", optional=True))
+    federal, federal_ok = await federal_groups(errors)
     created = datetime.fromisoformat(info["created"][:19]).replace(tzinfo=timezone.utc)
     return dict(
         age=(datetime.now(timezone.utc) - created).days, banned=info["isBanned"],
-        groups=groups["data"], friends=friends or set(), friends_known=friends is not None, errors=errors,
+        groups=groups["data"], friends=friends or set(), friends_known=friends is not None, errors=errors, federal=federal, federal_ok=federal_ok,
         inv=None if inv is None else inv["canView"],
         badges=None if badges is None else len(badges["data"]),
         names=None if history is None else len(history["data"]))
@@ -165,8 +185,13 @@ def assess(uid, p):
     for g in p["groups"]:
         gid, gname, rank = g["group"]["id"], g["group"]["name"], g["role"]["name"]
         row = listed.get(gid)
+        federal = gid in p.get("federal", ())
+        if federal and (not row or row["kind"] in ("cleared", "federal")) and not any(
+                w in rank.lower() for w in ("suspend", "blacklist", "banned", "terminat",
+                                            "citizen", "civilian", "visitor", "tourist")):
+            p["employed"] = True
         if not row:
-            lines.append(f"▫️ **{rank}** of {link(gid, gname)} ({gid})")
+            lines.append(f"{'🦅' if federal else '▫️'} **{rank}** of {link(gid, gname)} ({gid})")
             continue
         if row["kind"] == "flag":
             pts = min(20, 50 - flagged_points)
@@ -181,7 +206,7 @@ def assess(uid, p):
             lines.append(f"👁️ **{rank}** of watchlisted group {link(gid, gname)} ({gid})")
         else:
             bad = any(w in rank.lower() for w in ("suspend", "blacklist", "banned", "terminat"))
-            lines.append(f"{'⚠️' if bad else '✅'} **{rank}** of cleared group {link(gid, gname)} ({gid})")
+            lines.append(f"{'⚠️' if bad else '🦅' if federal else '✅'} **{rank}** of {'federal' if federal else 'cleared'} group {link(gid, gname)} ({gid})")
             if bad:
                 add(10, f"Disciplinary rank '{rank}' in {gname}")
 
@@ -309,11 +334,14 @@ async def setup_roles(i: discord.Interaction, analyst: discord.Role, leadership:
 async def bgc(i: discord.Interaction, username: str):
     if not await allowed(i, 1): return
     uid, name = await find(username)
-    score, level, why, alts, lines, blockers = assess(uid, await profile(uid))
+    p = await profile(uid)
+    score, level, why, alts, lines, blockers = assess(uid, p)
     suspended = suspend_if_needed(uid, blockers)
     await audit(i, f"bgc {name} ({uid}) score={score}" + (" clearance SUSPENDED" if suspended else ""))
     bar = "█" * (score // 10) + "░" * (10 - score // 10)
-    out = [REQUIREMENT, f"**{level}** `{bar}` {score}/100", "", "**Why this score**"]
+    status = ("🦅 **EMPLOYED BY THE FEDERAL GOVERNMENT**" if p.get("employed") else
+              "Federal employment: none found" if p["federal_ok"] else "⚠️ Federal employment could NOT be fully checked")
+    out = [REQUIREMENT, f"**{level}** `{bar}` {score}/100", status, "", "**Why this score**"]
     out += [f"🚩 +{p} {t}" for p, t in why] or ["✅ No flag or requirement issues."]
     out += ["", "**Possible alt signals** (manual review, not proof)"]
     out += [f"🔎 +{p} {t}" for p, t in alts] or ["None found."]
@@ -357,8 +385,8 @@ async def watch_remove(i: discord.Interaction, username: str):
     await audit(i, f"watchlist remove {name} ({uid})")
     await i.followup.send(f"Removed {name}.", ephemeral=True)
 
-@command("set", "Flag, watchlist, clear or remove a group (ID or link)", groups)
-@app_commands.choices(kind=[app_commands.Choice(name=n, value=n) for n in ("flag", "watch", "cleared", "remove")])
+@command("set", "Flag, watch, clear, federal or remove (ID or link)", groups)
+@app_commands.choices(kind=[app_commands.Choice(name=n, value=n) for n in ("flag", "watch", "cleared", "federal", "remove")])
 async def group_set(i: discord.Interaction, group: str, kind: str, reason: str = ""):
     if not await allowed(i, 2): return
     found = re.search(r"(?:groups|communities)/(\d{1,18})|^\s*(\d{1,18})\s*$", group)
@@ -471,7 +499,7 @@ async def group_list(i: discord.Interaction):
         names.update({g["id"]: g["name"] for g in d["data"]} if d else {})
     await audit(i, "group list")
     await show(i, f"Groups ({len(rows)})",
-               [f"{dict(flag='🚩', watch='👁️').get(r['kind'], '✅')} {link(r['id'], names.get(r['id'], 'Unknown'))} ({r['id']}) {r['reason']}"
+               [f"{dict(flag='🚩', watch='👁️', federal='🦅').get(r['kind'], '✅')} {link(r['id'], names.get(r['id'], 'Unknown'))} ({r['id']}) {r['reason']}"
                 for r in rows] or ["Empty."])
 
 @command("list", "All clearances, soonest expiry first", clear)
