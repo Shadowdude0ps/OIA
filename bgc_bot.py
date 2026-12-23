@@ -4,6 +4,8 @@ DATABASE_URL (Postgres connection string)."""
 import asyncio, hashlib, hmac, os, time
 from datetime import datetime, timezone
 
+from urllib.parse import quote
+
 import aiohttp, discord, psycopg
 from aiohttp import web
 from psycopg.rows import dict_row
@@ -83,10 +85,13 @@ def is_director(i):
     return i.user.guild_permissions.administrator or cfg("director") in {r.id for r in i.user.roles}
 
 # ---------- Roblox ----------
-async def api(url, body=None, optional=False):
+async def api(url, body=None, optional=False, errors=None):
     status = "no response"
+    key = os.environ.get("ROBLOX_API_KEY")
+    headers = {"x-api-key": key} if key and url.startswith(
+        ("https://friends.roblox.com/", "https://inventory.roblox.com/")) else {}
     for attempt in range(3):
-        async with bot.http_session.request("POST" if body else "GET", url, json=body) as r:
+        async with bot.http_session.request("POST" if body else "GET", url, json=body, headers=headers) as r:
             status = r.status
             if r.status == 429:
                 await asyncio.sleep(2 ** attempt * 2)
@@ -97,6 +102,8 @@ async def api(url, body=None, optional=False):
             print(f"Roblox {r.status}: {url} {(await r.text())[:200]}", flush=True)
             break
     if optional:
+        if errors is not None:
+            errors.append(f"{url.split('?')[0][8:]} (code {status})")
         return None  # unknown, never treated as zero
     raise RuntimeError(f"Roblox lookup failed (code {status} from {url.split('?')[0][8:]}). No result was produced.")
 
@@ -107,18 +114,33 @@ async def find(username):
         raise RuntimeError("No Roblox user with that name.")
     return d["data"][0]["id"], d["data"][0]["name"]
 
+async def get_friends(uid, errors):
+    ids, cursor = set(), ""
+    for _ in range(25):  # 50 per page
+        d = await api(f"https://friends.roblox.com/v1/users/{uid}/friends/find?limit=50&cursor={quote(cursor)}",
+                      optional=True, errors=errors)
+        if d is None:
+            return None
+        ids.update(f["id"] for f in d["PageItems"] if f["id"] > 0)
+        cursor = d.get("NextCursor")
+        if not cursor:
+            return ids
+    errors.append("friend list too long to read fully")
+    return None
+
 async def profile(uid):
+    errors = []
     info, groups, friends, inv, badges, history = await asyncio.gather(
         api(f"https://users.roblox.com/v1/users/{uid}"),
         api(f"https://groups.roblox.com/v2/users/{uid}/groups/roles"),
-        api(f"https://friends.roblox.com/v1/users/{uid}/friends", optional=True),
-        api(f"https://inventory.roblox.com/v1/users/{uid}/can-view-inventory", optional=True),
+        get_friends(uid, errors),
+        api(f"https://inventory.roblox.com/v1/users/{uid}/can-view-inventory", optional=True, errors=errors),
         api(f"https://badges.roblox.com/v1/users/{uid}/badges?limit=100", optional=True),
         api(f"https://users.roblox.com/v1/users/{uid}/username-history?limit=50", optional=True))
     created = datetime.fromisoformat(info["created"][:19]).replace(tzinfo=timezone.utc)
     return dict(
         age=(datetime.now(timezone.utc) - created).days, banned=info["isBanned"],
-        groups=groups["data"], friends={f["id"] for f in friends["data"]} if friends else set(), friends_known=friends is not None,
+        groups=groups["data"], friends=friends or set(), friends_known=friends is not None, errors=errors,
         inv=None if inv is None else inv["canView"],
         badges=None if badges is None else len(badges["data"]),
         names=None if history is None else len(history["data"]))
@@ -139,6 +161,7 @@ def assess(uid, p):
         gid, gname, rank = g["group"]["id"], g["group"]["name"], g["role"]["name"]
         row = listed.get(gid)
         if not row:
+            lines.append(f"▫️ **{rank}** of **{gname}** ({gid})")
             continue
         if row["kind"] == "flag":
             pts = min(20, 50 - flagged_points)
@@ -157,6 +180,10 @@ def assess(uid, p):
             "Friends with watchlisted ID(s): " + ", ".join(map(str, bad_friends[:10])))
     if not p.get("friends_known", True):
         add(0, "Friend list could NOT be checked")
+    if p["inv"] is None:
+        add(0, "Inventory could NOT be checked")
+    for e in p.get("errors", []):
+        add(0, f"Failed request: {e}")
     if p["banned"]:
         add(20, "Account is banned by Roblox")
         blockers.append("banned account")
@@ -277,7 +304,7 @@ async def bgc(i: discord.Interaction, username: str):
     out += [f"🚩 +{p} {t}" for p, t in why] or ["✅ No flag or requirement issues."]
     out += ["", "**Possible alt signals** (manual review, not proof)"]
     out += [f"🔎 +{p} {t}" for p, t in alts] or ["None found."]
-    out += ["", "**Clearance**", clearance_text(uid), "", "**Groups**"] + (lines or ["No cleared groups."])
+    out += ["", "**Clearance**", clearance_text(uid), "", "**Groups**"] + (sorted(lines, key=lambda x: x.startswith("▫️")) or ["No groups."])
     await show(i, f"Background Check: {name}", out, 0xED4245 if blockers else 0x57F287)
 
 @command("compare", "Compare two Roblox users")
