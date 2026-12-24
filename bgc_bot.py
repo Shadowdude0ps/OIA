@@ -1,7 +1,7 @@
 """Roblox background check bot.  pip install -r requirements.txt
 Environment variables: DISCORD_TOKEN, GUILD_ID, AUDIT_KEY (long random text),
 DATABASE_URL (Postgres connection string)."""
-import asyncio, hashlib, hmac, io, os, re, time
+import asyncio, gzip, hashlib, hmac, io, json, os, re, secrets, time
 from datetime import datetime, timezone
 
 from urllib.parse import quote
@@ -44,7 +44,15 @@ for table in (
     " status TEXT, by_id BIGINT, warned INT DEFAULT 0)",
     "audit(n BIGINT PRIMARY KEY, ts BIGINT, actor BIGINT, action TEXT, hash TEXT)"):
     run("CREATE TABLE IF NOT EXISTS " + table)
+run("CREATE TABLE IF NOT EXISTS notes(id BIGINT, ts BIGINT, by_id BIGINT, note TEXT)")
 run("ALTER TABLE users_flag ADD COLUMN IF NOT EXISTS name TEXT")
+run("CREATE TABLE IF NOT EXISTS links(discord_id BIGINT PRIMARY KEY, roblox_id BIGINT UNIQUE, name TEXT)")
+run("CREATE TABLE IF NOT EXISTS pending(discord_id BIGINT PRIMARY KEY, roblox_id BIGINT, name TEXT, code TEXT, expires BIGINT)")
+
+run("CREATE TABLE IF NOT EXISTS temp_tags(id BIGINT, tag TEXT, expires BIGINT, PRIMARY KEY(id, tag))")
+run("CREATE TABLE IF NOT EXISTS ranks(id BIGINT, group_id BIGINT, rank TEXT, PRIMARY KEY(id, group_id))")
+
+run("CREATE TABLE IF NOT EXISTS requests(id BIGINT PRIMARY KEY, discord_id BIGINT, level TEXT, reason TEXT, ts BIGINT)")
 
 def cfg(key):
     r = run("SELECT v FROM config WHERE k=?", key)
@@ -56,18 +64,55 @@ def sign(prev, ts, actor, action):
 async def audit(i, action):
     await record(i.user.id, action)
 
+STYLES = (  # start of the stored action, icon, title, colour
+    ("DENIED", "⛔", "Access denied", 0xED4245), ("🚨 AUTO-SUSPENDED", "🚨", "Auto-suspended", 0xED4245),
+    ("⌛ EXPIRED", "⌛", "Clearance expired", 0x99AAB5), ("⏰", "⏰", "Expiring soon", 0xFEE75C),
+    ("clearance issue", "✅", "Clearance issued", 0x57F287), ("clearance renew REFUSED", "⛔", "Renewal refused", 0xED4245),
+    ("clearance renew", "🔁", "Clearance renewed", 0x57F287), ("clearance reinstate REFUSED", "⛔", "Reinstate refused", 0xED4245),
+    ("clearance reinstate", "♻️", "Clearance reinstated", 0x57F287), ("clearance suspend", "⏸️", "Clearance suspended", 0xE67E22),
+    ("clearance revoke", "❌", "Clearance revoked", 0xED4245), ("clearance REFUSED", "⛔", "Clearance refused", 0xED4245),
+    ("clearance grant", "🧩", "Temporary compartment", 0x5865F2), ("clearance check", "🔎", "Clearance check", 0x5865F2),
+    ("clearance roster", "📋", "Roster check", 0x5865F2), ("bgc", "🕵️", "Background check", 0x5865F2),
+    ("watchlist add", "🚩", "Watchlist added", 0xE67E22), ("watchlist remove", "🏳️", "Watchlist removed", 0x57F287),
+    ("group", "👥", "Groups", 0x99AAB5), ("note", "📝", "Staff note", 0x99AAB5), ("link", "🔗", "Account linked", 0x5865F2),
+    ("unlink", "✂️", "Account unlinked", 0x99AAB5),
+    ("clearance request", "📨", "Clearance requested", 0x5865F2), ("request deny", "🚫", "Request denied", 0xED4245),
+    ("rank change", "🎖️", "Rank change", 0xFEE75C))
+
+def pretty(action):
+    for start, icon, title, colour in STYLES:
+        if action == start or action.startswith(start + " "):
+            detail = action[len(start):].strip()
+            if start in ("unlink",) and detail.isdigit():
+                detail = f"<@{detail}>"
+            return icon, title, detail, colour
+    return "•", "Activity", action, 0x99AAB5
+
+def entry(r):
+    icon, title, detail, _ = pretty(r["action"])
+    return f"{icon} **{title}** {detail[:350]}\n└ <t:{r['ts']}:R> by <@{r['actor']}> · #{r['n']}"
+
 async def record(actor, action):
     last = run("SELECT n,hash FROM audit ORDER BY n DESC LIMIT 1")
     ts, prev = int(time.time()), last[0]["hash"] if last else ""
     h = sign(prev, ts, actor, action)
-    run("INSERT INTO audit VALUES(?,?,?,?,?)", last[0]["n"] + 1 if last else 1, ts, actor, action, h)
+    n = last[0]["n"] + 1 if last else 1
+    run("INSERT INTO audit VALUES(?,?,?,?,?)", n, ts, actor, action, h)
     channel = bot.get_channel(cfg("log") or 0)
     if channel:
+        icon, title, detail, colour = pretty(action)
+        embed = discord.Embed(title=f"{icon} {title}", description=detail[:2000] or None, color=colour,
+                              timestamp=datetime.fromtimestamp(ts, timezone.utc))
+        embed.add_field(name="By", value=f"<@{actor}>")
+        embed.set_footer(text=f"#{n} · {h[:16]}")
+        none = discord.AllowedMentions.none()
         try:
-            await channel.send(f"<t:{ts}> <@{actor}> {action} `{h[:16]}`",
-                               allowed_mentions=discord.AllowedMentions.none())
+            await channel.send(embed=embed, allowed_mentions=none)
         except discord.HTTPException:
-            pass
+            try:  # no Embed Links permission
+                await channel.send(f"{icon} **{title}** {detail[:1500]} by <@{actor}> `#{n} {h[:16]}`", allowed_mentions=none)
+            except discord.HTTPException:
+                pass
 
 async def allowed(i, need):
     """1=Analyst 2=Leadership 3=Director. Server admins count as Director."""
@@ -211,6 +256,8 @@ def link(gid, name):
     name = name.replace("[", "(").replace("]", ")")  # square brackets break Discord links
     return f"[{name}](https://www.roblox.com/communities/{gid})"
 
+AGENCY_NAME = re.compile(r"(?<![A-Za-z0-9])(A\.?G\.?S|TUS)(?![A-Za-z0-9])", re.I)
+
 def assess(uid, p):
     why, alts, lines, blockers = [], [], [], []
     def add(points, text, bucket=why):
@@ -225,13 +272,14 @@ def assess(uid, p):
     for g in p["groups"]:
         gid, gname, rank = g["group"]["id"], g["group"]["name"], g["role"]["name"]
         row = listed.get(gid)
-        federal = gid in p.get("federal", ()) and not (row and row["kind"] == "exclude")
+        federal = ((gid in p.get("federal", ()) or bool(AGENCY_NAME.search(gname)))
+                   and not (row and row["kind"] in ("exclude", "federal")))  # "federal" marks the main group
         if federal and (not row or row["kind"] in ("cleared", "federal")) and not any(
                 w in rank.lower() for w in ("suspend", "blacklist", "banned", "terminat",
                                             "citizen", "civilian", "visitor", "tourist")):
             p["employed"] = True
         if not row or row["kind"] in ("exclude", "federal"):
-            lines.append(f"{'🦅' if federal else '▫️'} **{rank}** of {link(gid, gname)} ({gid})")
+            lines.append(f"{'🦅' if federal else '▫️'} **{rank}** of {'federal agency ' if federal else ''}{link(gid, gname)} ({gid})")
             continue
         if row["kind"] == "flag":
             pts = min(20, 50 - flagged_points)
@@ -246,7 +294,7 @@ def assess(uid, p):
             lines.append(f"👁️ **{rank}** of watchlisted group {link(gid, gname)} ({gid})")
         else:
             bad = any(w in rank.lower() for w in ("suspend", "blacklist", "banned", "terminat"))
-            lines.append(f"{'⚠️' if bad else '🦅' if federal else '✅'} **{rank}** of {'federal' if federal else 'cleared'} group {link(gid, gname)} ({gid})")
+            lines.append(f"{'⚠️' if bad else '🦅' if federal else '✅'} **{rank}** of {'federal agency' if federal else 'cleared group'} {link(gid, gname)} ({gid})")
             if bad:
                 add(10, f"Disciplinary rank '{rank}' in {gname}")
 
@@ -291,6 +339,9 @@ def suspend_if_needed(uid, blockers):
         return bool(run("UPDATE clearance SET status='SUSPENDED' WHERE id=? AND status='ACTIVE' RETURNING id", uid))
     return False
 
+def temp_tags(uid):
+    return run("SELECT tag, expires FROM temp_tags WHERE id=? AND expires>? ORDER BY tag", uid, int(time.time()))
+
 def clearance_text(uid):
     r = run("SELECT * FROM clearance WHERE id=?", uid)
     if not r:
@@ -298,7 +349,80 @@ def clearance_text(uid):
     c = r[0]
     status = "EXPIRED" if c["expires"] and c["expires"] < time.time() and c["status"] == "ACTIVE" else c["status"]
     expiry = f"<t:{c['expires']}:D>" if c["expires"] else "Never"
-    return f"**{c['level']}** {c['tags']}\nStatus: {status} | Expires: {expiry} | By <@{c['by_id']}>"
+    temp = "".join(f"\nTemporary: {t['tag']} until <t:{t['expires']}:f>" for t in temp_tags(uid))
+    return f"**{c['level']}** {c['tags']}{temp}\nStatus: {status} | Expires: {expiry} | By <@{c['by_id']}>"
+
+# ---------- Discord roles ----------
+async def sync_member(discord_id, uid):
+    """Gives the role for a valid clearance and removes the others. False if Discord refused."""
+    staff = {cfg(k) for k in ("analyst", "leadership", "director")}
+    roles = {level: cfg(f"role_{n}") for n, level in enumerate(LEVELS)}
+    managed = {r for r in roles.values() if r} - staff  # never hand out bot permissions
+    guild = bot.get_guild(GUILD.id)
+    if not managed:
+        return True
+    if not guild:
+        return False
+    want = None
+    if not clearance_problems(uid):
+        want = roles[run("SELECT level FROM clearance WHERE id=?", uid)[0]["level"]]
+    try:
+        member = await guild.fetch_member(discord_id)
+        have = {r.id for r in member.roles}
+        remove = [discord.Object(id=r) for r in managed & have if r != want]
+        if remove:
+            await member.remove_roles(*remove, reason="clearance sync")
+        if want in managed and want not in have:
+            await member.add_roles(discord.Object(id=want), reason="clearance sync")
+    except discord.NotFound as e:
+        return e.code == 10007  # 10007 = they left the server
+    except discord.HTTPException as e:
+        print("role sync", discord_id, repr(e), flush=True)
+        return False
+    return True
+
+async def sync_roles(uid, i=None):
+    for r in run("SELECT discord_id FROM links WHERE roblox_id=?", uid):
+        if not await sync_member(r["discord_id"], uid) and i:
+            await i.followup.send("⚠️ Discord roles could not be updated. Check the bot has Manage Roles "
+                                  "and sits above the clearance roles.", ephemeral=True)
+
+async def dm(discord_id, text):
+    try:
+        await (await bot.fetch_user(discord_id)).send(text, allowed_mentions=discord.AllowedMentions.none())
+        return True
+    except discord.HTTPException as e:
+        print("dm", discord_id, repr(e), flush=True)
+        return False
+
+def is_self(i, uid):
+    return bool(run("SELECT 1 FROM links WHERE discord_id=? AND roblox_id=?", i.user.id, uid))
+
+async def dm_suspended(uid, reason=None):
+    """DMs the linked member. Automatic suspensions give no reason, so watchlist details stay private."""
+    c = run("SELECT level, tags FROM clearance WHERE id=?", uid)[0]
+    ranks = [r["rank"] for r in run("SELECT rank FROM ranks WHERE id=?", uid) if r["rank"]]
+    text = (f"⏸️ **Your clearance has been suspended.**\nLevel: {c['level']} {c['tags']}\n"
+            + (f"Rank: {', '.join(ranks)}\n" if ranks else "")
+            + (f"Reason: {reason}\n" if reason else "") + "Contact leadership if you have questions.")
+    sent = False
+    for r in run("SELECT discord_id FROM links WHERE roblox_id=?", uid):
+        try:
+            user = await bot.fetch_user(r["discord_id"])
+            await user.send(text, allowed_mentions=discord.AllowedMentions.none())
+            sent = True
+        except discord.HTTPException as e:
+            print("dm", r["discord_id"], repr(e), flush=True)
+    return sent
+
+async def alert(text):
+    channel, role = bot.get_channel(cfg("log") or 0), cfg("leadership")
+    if channel:
+        try:
+            await channel.send((f"<@&{role}> " if role else "") + text[:1800], allowed_mentions=discord.AllowedMentions(
+                everyone=False, users=False, roles=[discord.Object(id=role)] if role else False))
+        except discord.HTTPException as e:
+            print("alert", repr(e), flush=True)
 
 # ---------- Pages ----------
 class Pages(discord.ui.View):
@@ -377,6 +501,9 @@ async def bgc(i: discord.Interaction, username: str):
     p = await profile(uid)
     score, level, why, alts, lines, blockers = assess(uid, p)
     suspended = suspend_if_needed(uid, blockers)
+    await sync_roles(uid, i)
+    if suspended:
+        await dm_suspended(uid)
     errors = []
     count, dates, capped = await badge_history(uid, errors)
     await audit(i, f"bgc {name} ({uid}) score={score}" + (" clearance SUSPENDED" if suspended else ""))
@@ -423,7 +550,9 @@ async def watch_add(i: discord.Interaction, username: str, reason: app_commands.
     uid, name = await find(username)
     run("INSERT INTO users_flag VALUES(?,?,?) ON CONFLICT (id) DO UPDATE SET reason=EXCLUDED.reason, name=EXCLUDED.name",
         uid, reason, name)
-    suspend_if_needed(uid, ["watchlisted"])
+    if suspend_if_needed(uid, ["watchlisted"]):
+        await dm_suspended(uid)
+    await sync_roles(uid, i)
     await audit(i, f"watchlist add {name} ({uid}): {reason}")
     await i.followup.send(f"🚩 {name} added.", ephemeral=True)
 
@@ -432,6 +561,7 @@ async def watch_remove(i: discord.Interaction, username: str):
     if not await allowed(i, 2): return
     uid, name = await find(username)
     run("DELETE FROM users_flag WHERE id=?", uid)
+    await sync_roles(uid, i)
     await audit(i, f"watchlist remove {name} ({uid})")
     await i.followup.send(f"Removed {name}.", ephemeral=True)
 
@@ -461,22 +591,37 @@ async def clear_issue(i: discord.Interaction, username: str, level: str,
     if unknown:
         return await i.followup.send(f"⛔ Unknown compartment(s): {', '.join(unknown)[:500]}\n"
                                      f"Valid: {', '.join(COMPARTMENTS)}", ephemeral=True)
-    compartments = " // ".join(tags)
     uid, name = await find(username)
+    await issue(i, uid, name, level, days, " // ".join(tags))
+
+async def issue(i, uid, name, level, days, compartments, request=None):
+    """Runs the check and issues. True only if a clearance was issued."""
+    if is_self(i, uid):
+        await i.followup.send("⛔ You can't issue your own clearance.", ephemeral=True)
+        return False
     held = run("SELECT level FROM clearance WHERE id=?", uid)
     if held and LEVELS.index(held[0]["level"]) >= 2 and not is_director(i):
-        return await i.followup.send("⛔ Only a Director can replace that clearance.", ephemeral=True)
+        await i.followup.send("⛔ Only a Director can replace that clearance.", ephemeral=True)
+        return False
     blockers = assess(uid, await profile(uid))[5]
     if blockers:
         await audit(i, f"clearance REFUSED {name} ({uid})")
-        return await i.followup.send(f"⛔ Not issued: {', '.join(blockers)[:1500]}\n{REQUIREMENT}", ephemeral=True)
+        await i.followup.send(f"⛔ Not issued: {', '.join(blockers)[:1500]}\n{REQUIREMENT}", ephemeral=True)
+        return False
+    if request and not run("DELETE FROM requests WHERE id=? AND ts=? RETURNING id", uid, request["ts"]):
+        await i.followup.send("That request was already handled.", ephemeral=True)
+        return False
     expires = int(time.time()) + days * 86400 if days else 0
     run("INSERT INTO clearance VALUES(?,?,?,?,?,'ACTIVE',?,0) ON CONFLICT (id) DO UPDATE SET "
         "name=EXCLUDED.name, level=EXCLUDED.level, tags=EXCLUDED.tags, expires=EXCLUDED.expires, "
         "status='ACTIVE', by_id=EXCLUDED.by_id, warned=0",
         uid, name, level, compartments[:200], expires, i.user.id)
+    run("DELETE FROM temp_tags WHERE id=?", uid)
+    run("DELETE FROM ranks WHERE id=?", uid)  # fresh rank baseline
+    await sync_roles(uid, i)
     await audit(i, f"clearance issue {name} ({uid}) {level} {compartments[:200]} days={days}")
     await i.followup.send(f"✅ Clearance issued to {name}\n{clearance_text(uid)}", ephemeral=True)
+    return True
 
 @clear_issue.autocomplete("compartments")
 async def compartment_choices(i: discord.Interaction, current: str):
@@ -499,7 +644,10 @@ async def clear_revoke(i: discord.Interaction, username: str, reason: str):
     held = run("SELECT level FROM clearance WHERE id=?", uid)
     if held and LEVELS.index(held[0]["level"]) >= 2 and not is_director(i):
         return await i.followup.send("⛔ Only a Director can revoke that level.", ephemeral=True)
+    if not held:
+        return await i.followup.send("No clearance on record.", ephemeral=True)
     run("UPDATE clearance SET status='REVOKED' WHERE id=?", uid)
+    await sync_roles(uid, i)
     await audit(i, f"clearance revoke {name} ({uid}): {reason[:200]}")
     await i.followup.send(clearance_text(uid), ephemeral=True)
 
@@ -514,7 +662,7 @@ async def clear_view(i: discord.Interaction, username: str):
 async def audit_view(i: discord.Interaction):
     if not await allowed(i, 3): return
     rows = run("SELECT * FROM audit ORDER BY n DESC LIMIT 100")
-    await show(i, "Audit log", [f"#{r['n']} <t:{r['ts']}:f> <@{r['actor']}> {r['action']}" for r in rows] or ["Empty."])
+    await show(i, "Audit log", [entry(r) for r in rows] or ["Empty."])
 
 @command("verify", "Check the audit log for tampering", log)
 async def audit_verify(i: discord.Interaction):
@@ -567,7 +715,320 @@ async def clear_history(i: discord.Interaction, username: str):
     rows = run("SELECT * FROM audit WHERE strpos(action, ?) > 0 ORDER BY n DESC LIMIT 50", f"({uid})")
     await audit(i, f"clearance history {name}")
     await show(i, f"History: {name}",
-               [f"<t:{r['ts']}:f> <@{r['actor']}> {r['action']}" for r in rows] or ["None."])
+               [entry(r) for r in rows] or ["None."])
+
+def clearance_problems(uid, level=None, compartment=None):
+    r = run("SELECT * FROM clearance WHERE id=?", uid)
+    if not r:
+        return ["no clearance on record"]
+    c, problems = r[0], []
+    if c["status"] != "ACTIVE":
+        problems.append(f"status is {c['status']}")
+    elif c["expires"] and c["expires"] < time.time():
+        problems.append("expired")
+    if run("SELECT 1 FROM users_flag WHERE id=?", uid):
+        problems.append("on the watchlist")
+    if level and LEVELS.index(c["level"]) < LEVELS.index(level):
+        problems.append(f"level is below {level}")
+    if compartment and compartment not in c["tags"].split(" // ") + [t["tag"] for t in temp_tags(uid)]:
+        problems.append(f"missing compartment {compartment}")
+    return problems
+
+@command("check", "Is this person cleared? live=True also checks Roblox now", clear)
+@app_commands.choices(level=[app_commands.Choice(name=n, value=n) for n in LEVELS],
+                      compartment=[app_commands.Choice(name=n, value=n) for n in COMPARTMENTS])
+async def clear_check(i: discord.Interaction, username: str, level: str = None, compartment: str = None,
+                      live: bool = False):
+    if not await allowed(i, 1): return
+    uid, name = await find(username)
+    found, suspended = [], False
+    if live:
+        found = assess(uid, await profile(uid))[5]
+        suspended = suspend_if_needed(uid, found)
+        await sync_roles(uid, i)
+        if suspended:
+            await dm_suspended(uid)
+    problems = list(dict.fromkeys(clearance_problems(uid, level, compartment) + found))
+    await audit(i, f"clearance check {name} ({uid}) {level or ''} {compartment or ''}: "
+                   f"{'FAIL' if problems else 'PASS'}" + (" clearance SUSPENDED" if suspended else ""))
+    verdict = f"⛔ **NOT CLEARED**: {', '.join(problems)[:1500]}" if problems else "✅ **CLEARED**"
+    basis = "Checked against Roblox just now." if live else "Records only. Use live:True to check Roblox now."
+    await i.followup.send(f"**{name}**\n{verdict}\n{clearance_text(uid)}\n-# {basis}", ephemeral=True)
+
+@command("roster", "Check up to 20 usernames at once (records only)", clear)
+@app_commands.choices(level=[app_commands.Choice(name=n, value=n) for n in LEVELS],
+                      compartment=[app_commands.Choice(name=n, value=n) for n in COMPARTMENTS])
+async def clear_roster(i: discord.Interaction, usernames: str, level: str = None, compartment: str = None):
+    if not await allowed(i, 1): return
+    wanted = list(dict.fromkeys(usernames.replace(",", " ").split()))
+    if not wanted or len(wanted) > 20:
+        return await i.followup.send("Enter 1 to 20 usernames, separated by spaces or commas.", ephemeral=True)
+    lines, logged, passed = [], [], 0
+    for username in wanted:
+        try:
+            uid, name = await find(username)
+        except RuntimeError as e:
+            lines.append(f"❓ **{username[:40]}**: {e}")
+            continue
+        problems = clearance_problems(uid, level, compartment)
+        passed += not problems
+        lines.append(f"⛔ **{name}**: {', '.join(problems)}" if problems else f"✅ **{name}**")
+        logged.append(f"{name} ({uid}) {'FAIL' if problems else 'PASS'}")
+    await audit(i, f"clearance roster {level or ''} {compartment or ''}: {', '.join(logged)}"[:1800])
+    await show(i, f"Roster: {passed}/{len(wanted)} cleared", lines)
+
+@command("renew", "Extend a clearance (runs a check first)", clear)
+async def clear_renew(i: discord.Interaction, username: str, days: app_commands.Range[int, 1, 3650] = 90):
+    if not await allowed(i, 2): return
+    uid, name = await find(username)
+    if is_self(i, uid):
+        return await i.followup.send("⛔ You can't change your own clearance.", ephemeral=True)
+    held = run("SELECT * FROM clearance WHERE id=?", uid)
+    if not held:
+        return await i.followup.send("No clearance on record. Use /clearance issue.", ephemeral=True)
+    c = held[0]
+    if LEVELS.index(c["level"]) >= 2 and not is_director(i):
+        return await i.followup.send("⛔ Only a Director can renew that level.", ephemeral=True)
+    if c["status"] not in ("ACTIVE", "EXPIRED"):
+        return await i.followup.send(f"⛔ Status is {c['status']}. Use /clearance issue to grant it again.", ephemeral=True)
+    if not c["expires"]:
+        return await i.followup.send("That clearance never expires.", ephemeral=True)
+    blockers = assess(uid, await profile(uid))[5]
+    if blockers:
+        suspended = suspend_if_needed(uid, blockers)
+        await sync_roles(uid, i)
+        if suspended:
+            await dm_suspended(uid)
+        await audit(i, f"clearance renew REFUSED {name} ({uid})" + (" clearance SUSPENDED" if suspended else ""))
+        return await i.followup.send(f"⛔ Not renewed: {', '.join(blockers)[:1500]}\n{REQUIREMENT}", ephemeral=True)
+    expires = max(int(time.time()), c["expires"]) + days * 86400
+    # the status condition stops a revoke made during the check from being undone
+    done = run("UPDATE clearance SET status='ACTIVE', expires=?, by_id=?, warned=0 "
+               "WHERE id=? AND status IN ('ACTIVE','EXPIRED') RETURNING id", expires, i.user.id, uid)
+    if not done:
+        return await i.followup.send("⛔ The clearance changed during the check. Nothing was renewed.", ephemeral=True)
+    await sync_roles(uid, i)
+    await audit(i, f"clearance renew {name} ({uid}) days={days}")
+    await i.followup.send(f"✅ Renewed {name}\n{clearance_text(uid)}", ephemeral=True)
+
+@command("expiring", "Active clearances that expire soon", clear)
+async def clear_expiring(i: discord.Interaction, days: app_commands.Range[int, 1, 365] = 30):
+    if not await allowed(i, 2): return
+    now = int(time.time())
+    rows = run("SELECT * FROM clearance WHERE status='ACTIVE' AND expires>? AND expires<=? ORDER BY expires",
+               now, now + days * 86400)
+    await audit(i, f"clearance expiring days={days}")
+    await show(i, f"Expiring within {days} days ({len(rows)})",
+               [f"**{r['name']}**: {r['level']}, <t:{r['expires']}:R>" for r in rows] or ["None."])
+
+@command("help", "List the bot's commands")
+async def help_command(i: discord.Interaction):
+    if not await allowed(i, 1): return
+    lines = []
+    for c in bot.tree.get_commands(guild=GUILD):
+        for sub in getattr(c, "commands", [c]):
+            lines.append(f"`/{sub.qualified_name}` {sub.description}")
+    await show(i, "Commands", sorted(lines))
+
+@command("status", "Is the bot set up and working?")
+async def status_command(i: discord.Interaction):
+    if not await allowed(i, 2): return
+    def mark(ok, text): return f"{'✅' if ok else '⚠️'} {text}"
+    channel = bot.get_channel(cfg("log") or 0)
+    can_post = bool(channel) and channel.permissions_for(channel.guild.me).send_messages
+    active = run("SELECT COUNT(*) AS c FROM clearance WHERE status='ACTIVE'")[0]["c"]
+    nxt = autoscan.next_iteration
+    out = [mark(all(cfg(k) for k in ("analyst", "leadership", "director")), "Staff roles set"),
+           mark(can_post, "Log channel can be posted to"),
+           mark(bool(os.environ.get("ROBLOX_API_KEY")), "Roblox API key present (not tested)"),
+           mark(bool(run("SELECT 1 FROM groups_list WHERE kind='federal'")), "Federal main group set"),
+           mark(autoscan.is_running(), "Auto-scan running" + (f", next <t:{int(nxt.timestamp())}:R>" if nxt else "")),
+           f"Active clearances: {active}"]
+    await i.followup.send("\n".join(out), ephemeral=True)
+
+notes = group("note")
+
+@command("add", "Add a staff note about a user", notes)
+async def note_add(i: discord.Interaction, username: str, note: app_commands.Range[str, 3, 400]):
+    if not await allowed(i, 1): return
+    uid, name = await find(username)
+    run("INSERT INTO notes VALUES(?,?,?,?)", uid, int(time.time()), i.user.id, note)
+    await audit(i, f"note add {name} ({uid})")
+    await i.followup.send("✅ Note saved.", ephemeral=True)
+
+@command("view", "View notes about a user", notes)
+async def note_view(i: discord.Interaction, username: str):
+    if not await allowed(i, 1): return
+    uid, name = await find(username)
+    rows = run("SELECT * FROM notes WHERE id=? ORDER BY ts DESC", uid)
+    await audit(i, f"note view {name} ({uid})")
+    await show(i, f"Notes: {name}",
+               [f"<t:{r['ts']}:f> <@{r['by_id']}>: {r['note']}" for r in rows] or ["No notes."])
+
+@command("reinstate", "Restore a suspended clearance (runs a check first)", clear)
+async def clear_reinstate(i: discord.Interaction, username: str, reason: app_commands.Range[str, 3, 200]):
+    if not await allowed(i, 2): return
+    uid, name = await find(username)
+    held = run("SELECT * FROM clearance WHERE id=?", uid)
+    if not held or held[0]["status"] != "SUSPENDED":
+        return await i.followup.send("Only a SUSPENDED clearance can be reinstated.", ephemeral=True)
+    c = held[0]
+    if LEVELS.index(c["level"]) >= 2 and not is_director(i):
+        return await i.followup.send("⛔ Only a Director can reinstate that level.", ephemeral=True)
+    if run("SELECT 1 FROM links WHERE discord_id=? AND roblox_id=?", i.user.id, uid):
+        return await i.followup.send("⛔ You can't reinstate your own clearance.", ephemeral=True)
+    if c["expires"] and c["expires"] <= time.time():
+        return await i.followup.send("It has expired. Use /clearance issue.", ephemeral=True)
+    blockers = assess(uid, await profile(uid))[5]
+    if blockers:
+        await audit(i, f"clearance reinstate REFUSED {name} ({uid})")
+        return await i.followup.send(f"⛔ Not reinstated: {', '.join(blockers)[:1500]}", ephemeral=True)
+    if not run("UPDATE clearance SET status='ACTIVE' WHERE id=? AND status='SUSPENDED' RETURNING id", uid):
+        return await i.followup.send("⛔ The clearance changed during the check.", ephemeral=True)
+    await sync_roles(uid, i)
+    await audit(i, f"clearance reinstate {name} ({uid}): {reason}")
+    await i.followup.send(f"✅ Reinstated {name}\n{clearance_text(uid)}", ephemeral=True)
+
+@command("suspend", "Pause a clearance and DM the person (they see the reason)", clear)
+async def clear_suspend(i: discord.Interaction, username: str, reason: app_commands.Range[str, 3, 200]):
+    if not await allowed(i, 2): return
+    uid, name = await find(username)
+    held = run("SELECT level FROM clearance WHERE id=?", uid)
+    if held and LEVELS.index(held[0]["level"]) >= 2 and not is_director(i):
+        return await i.followup.send("⛔ Only a Director can suspend that level.", ephemeral=True)
+    if not run("UPDATE clearance SET status='SUSPENDED' WHERE id=? AND status='ACTIVE' RETURNING id", uid):
+        return await i.followup.send("No active clearance to suspend.", ephemeral=True)
+    await sync_roles(uid, i)
+    sent = await dm_suspended(uid, reason)
+    await audit(i, f"clearance suspend {name} ({uid}): {reason}")
+    note = "They were sent a DM." if sent else "⚠️ No DM sent (not linked, or their DMs are closed)."
+    await i.followup.send(f"⏸️ Suspended {name}. {note}", ephemeral=True)
+
+@command("grant", "Temporary compartment. days=0 removes it", clear)
+@app_commands.choices(compartment=[app_commands.Choice(name=n, value=n) for n in COMPARTMENTS])
+async def clear_grant(i: discord.Interaction, username: str, compartment: str, days: app_commands.Range[int, 0, 365]):
+    if not await allowed(i, 2): return
+    uid, name = await find(username)
+    if is_self(i, uid):
+        return await i.followup.send("⛔ You can't change your own clearance.", ephemeral=True)
+    held = run("SELECT level, status, expires FROM clearance WHERE id=?", uid)
+    if not held:
+        return await i.followup.send("No clearance on record.", ephemeral=True)
+    if LEVELS.index(held[0]["level"]) >= 2 and not is_director(i):
+        return await i.followup.send("⛔ Only a Director can change that level.", ephemeral=True)
+    if days:
+        if clearance_problems(uid):
+            return await i.followup.send(f"⛔ Not cleared: {', '.join(clearance_problems(uid))}", ephemeral=True)
+        run("INSERT INTO temp_tags VALUES(?,?,?) ON CONFLICT (id, tag) DO UPDATE SET expires=EXCLUDED.expires",
+            uid, compartment, int(time.time()) + days * 86400)
+    else:
+        run("DELETE FROM temp_tags WHERE id=? AND tag=?", uid, compartment)
+    await audit(i, f"clearance grant {name} ({uid}) {compartment} days={days}")
+    await i.followup.send(f"**{name}**\n{clearance_text(uid)}", ephemeral=True)
+
+@command("bulk", "Watchlist up to 20 users with one reason", watch)
+async def watch_bulk(i: discord.Interaction, usernames: str, reason: app_commands.Range[str, 3, 200]):
+    if not await allowed(i, 2): return
+    wanted = list(dict.fromkeys(usernames.replace(",", " ").split()))
+    if not wanted or len(wanted) > 20:
+        return await i.followup.send("Enter 1 to 20 usernames, separated by spaces or commas.", ephemeral=True)
+    lines = []
+    for username in wanted:
+        try:
+            uid, name = await find(username)
+        except RuntimeError as e:
+            lines.append(f"❓ **{username[:40]}**: {e}")
+            continue
+        run("INSERT INTO users_flag VALUES(?,?,?) ON CONFLICT (id) DO UPDATE SET reason=EXCLUDED.reason, name=EXCLUDED.name",
+            uid, reason, name)
+        if suspend_if_needed(uid, ["watchlisted"]):
+            await dm_suspended(uid)
+        await sync_roles(uid, i)
+        await audit(i, f"watchlist add {name} ({uid}): {reason}")
+        lines.append(f"🚩 **{name}** added")
+    await show(i, "Bulk watchlist", lines)
+
+# ---------- Linking Discord to Roblox ----------
+verify = group("verify")
+WORDS = ("apple river cloud tiger maple stone ocean candle garden rocket silver forest "
+         "pencil window bridge planet orange violin meadow lantern pepper harbor copper falcon").split()
+
+@command("start", "Link your Roblox account", verify)
+async def verify_start(i: discord.Interaction, username: str):
+    await i.response.defer(ephemeral=True)
+    uid, name = await find(username)
+    code = " ".join(secrets.choice(WORDS) for _ in range(6))
+    run("INSERT INTO pending VALUES(?,?,?,?,?) ON CONFLICT (discord_id) DO UPDATE SET roblox_id=EXCLUDED.roblox_id, "
+        "name=EXCLUDED.name, code=EXCLUDED.code, expires=EXCLUDED.expires", i.user.id, uid, name, code, int(time.time()) + 1800)
+    await i.followup.send(f"Put this in the **About** section of {name}'s Roblox profile:\n`{code}`\n"
+                          "Then run `/verify confirm` within 30 minutes.", ephemeral=True)
+
+@command("confirm", "Finish linking after adding the code", verify)
+async def verify_confirm(i: discord.Interaction):
+    await i.response.defer(ephemeral=True)
+    r = run("SELECT * FROM pending WHERE discord_id=? AND expires>?", i.user.id, int(time.time()))
+    if not r:
+        return await i.followup.send("Run `/verify start` first (codes last 30 minutes).", ephemeral=True)
+    uid, name = r[0]["roblox_id"], r[0]["name"]
+    info = await api(f"https://users.roblox.com/v1/users/{uid}")
+    if r[0]["code"] not in (info.get("description") or "").lower():
+        return await i.followup.send("Code not found on that profile. Save it, wait a minute and try again.", ephemeral=True)
+    old = run("SELECT * FROM links WHERE discord_id=? OR roblox_id=?", i.user.id, uid)
+    run("DELETE FROM links WHERE discord_id=? OR roblox_id=?", i.user.id, uid)
+    run("INSERT INTO links VALUES(?,?,?)", i.user.id, uid, name)
+    run("DELETE FROM pending WHERE discord_id=?", i.user.id)
+    for o in old:  # take roles off the previous link
+        if o["discord_id"] != i.user.id:
+            await sync_member(o["discord_id"], 0)
+    await sync_roles(uid, i)
+    await audit(i, f"link {name} ({uid})")
+    await i.followup.send(f"✅ Linked to {name}. You can remove the code now.", ephemeral=True)
+
+@command("whois", "Which Roblox account is a member linked to?", verify)
+async def verify_whois(i: discord.Interaction, member: discord.Member):
+    if not await allowed(i, 1): return
+    r = run("SELECT * FROM links WHERE discord_id=?", member.id)
+    await audit(i, f"whois {member.id}")
+    await i.followup.send(f"{r[0]['name']} ({r[0]['roblox_id']})\n{clearance_text(r[0]['roblox_id'])}"
+                          if r else "Not linked.", ephemeral=True)
+
+@command("unlink", "Remove a member's link and clearance roles", verify)
+async def verify_unlink(i: discord.Interaction, member: discord.Member):
+    if not await allowed(i, 2): return
+    if member.id == i.user.id:
+        return await i.followup.send("⛔ Ask someone else to unlink you.", ephemeral=True)
+    if not await sync_member(member.id, 0):
+        return await i.followup.send("⚠️ Their roles could not be removed, so the link was kept.", ephemeral=True)
+    run("DELETE FROM links WHERE discord_id=?", member.id)
+    await audit(i, f"unlink {member.id}")
+    await i.followup.send("✅ Unlinked.", ephemeral=True)
+
+@command("clearance_roles", "Set the Discord role for each clearance level", setup)
+async def setup_clearance_roles(i: discord.Interaction, confidential: discord.Role, secret: discord.Role,
+                                top_secret: discord.Role, ts_sci: discord.Role):
+    if not i.user.guild_permissions.administrator:
+        return await i.response.send_message("⛔ Admins only.", ephemeral=True)
+    roles = (confidential, secret, top_secret, ts_sci)
+    staff = {cfg(k) for k in ("analyst", "leadership", "director")}
+    bad = [r.name for r in roles if r.id in staff or r.permissions.administrator or not r.is_assignable()]
+    if bad:
+        return await i.response.send_message(
+            f"⛔ Can't use: {', '.join(bad)}. Pick roles below the bot's role, not staff or admin roles, "
+            "and give the bot Manage Roles.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    for n, r in enumerate(roles):
+        run("INSERT INTO config VALUES(?,?) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v", f"role_{n}", r.id)
+    await audit(i, "changed clearance roles")
+    await i.followup.send("✅ Saved. Roles update on the next change or auto-scan.", ephemeral=True)
+
+@command("backup", "Download a copy of the database")
+async def backup(i: discord.Interaction):
+    if not await allowed(i, 3): return
+    data = {t: run("SELECT * FROM " + t) for t in
+            ("config", "users_flag", "groups_list", "clearance", "audit", "notes", "links", "temp_tags", "ranks", "requests")}
+    await audit(i, "database backup")
+    file = discord.File(io.BytesIO(gzip.compress(json.dumps(data).encode())), "backup.json.gz")
+    await i.followup.send("Keep this private.", file=file, ephemeral=True)
 
 # ---------- Keep-alive page for the pinger ----------
 async def start_web():
@@ -577,6 +1038,86 @@ async def start_web():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 10000))).start()
 
+# ---------- Requests ----------
+@command("myclearance", "See your own clearance")
+async def my_clearance(i: discord.Interaction):
+    await i.response.defer(ephemeral=True)
+    r = run("SELECT * FROM links WHERE discord_id=?", i.user.id)
+    await i.followup.send(f"**{r[0]['name']}**\n{clearance_text(r[0]['roblox_id'])}" if r
+                          else "Link your account first with `/verify start`.", ephemeral=True)
+
+requests = group("request")
+
+@command("clearance", "Ask leadership for a clearance", requests)
+@app_commands.choices(level=[app_commands.Choice(name=n, value=n) for n in LEVELS])
+async def request_clearance(i: discord.Interaction, level: str, reason: app_commands.Range[str, 3, 200]):
+    await i.response.defer(ephemeral=True)
+    r = run("SELECT * FROM links WHERE discord_id=?", i.user.id)
+    if not r:
+        return await i.followup.send("Link your account first with `/verify start`.", ephemeral=True)
+    uid, name = r[0]["roblox_id"], r[0]["name"]
+    if not run("INSERT INTO requests VALUES(?,?,?,?,?) ON CONFLICT (id) DO NOTHING RETURNING id",
+               uid, i.user.id, level, reason, int(time.time())):
+        return await i.followup.send("You already have a request waiting.", ephemeral=True)
+    await audit(i, f"clearance request {name} ({uid}) {level}: {reason}")
+    await alert(f"📨 {name} requests {level}. Use /request approve or /request deny.")
+    await i.followup.send("✅ Request sent.", ephemeral=True)
+
+@command("list", "Clearance requests waiting for a decision", requests)
+async def request_list(i: discord.Interaction):
+    if not await allowed(i, 2): return
+    rows = run("SELECT r.*, l.name FROM requests r LEFT JOIN links l ON l.roblox_id=r.id ORDER BY r.ts")
+    await audit(i, "request list")
+    await show(i, f"Requests ({len(rows)})",
+               [f"**{r['name'] or r['id']}**: {r['level']}, <t:{r['ts']}:R>\n└ {r['reason']}" for r in rows] or ["None."])
+
+async def pending_request(i, username):
+    """Checks rank and finds the request. Returns (uid, name, request) or None."""
+    if not await allowed(i, 2): return None
+    uid, name = await find(username)
+    r = run("SELECT * FROM requests WHERE id=?", uid)
+    if not r:
+        await i.followup.send("No request waiting for that user.", ephemeral=True)
+    elif LEVELS.index(r[0]["level"]) >= 2 and not is_director(i):
+        await i.followup.send("⛔ Only a Director can decide that level.", ephemeral=True)
+    elif r[0]["discord_id"] == i.user.id or is_self(i, uid):
+        await i.followup.send("⛔ You can't decide your own request.", ephemeral=True)
+    else:
+        return uid, name, r[0]
+
+@command("approve", "Approve a request (runs a check first)", requests)
+async def request_approve(i: discord.Interaction, username: str, days: app_commands.Range[int, 0, 3650] = 90):
+    found = await pending_request(i, username)
+    if not found: return
+    uid, name, r = found
+    if not run("SELECT 1 FROM links WHERE discord_id=? AND roblox_id=?", r["discord_id"], uid):
+        run("DELETE FROM requests WHERE id=?", uid)
+        return await i.followup.send("They are no longer linked, so the request was removed.", ephemeral=True)
+    if await issue(i, uid, name, r["level"], days, "", request=r):
+        await dm(r["discord_id"], f"✅ Your {r['level']} clearance request was approved.")
+
+@command("deny", "Deny a request and DM the reason", requests)
+async def request_deny(i: discord.Interaction, username: str, reason: app_commands.Range[str, 3, 200]):
+    found = await pending_request(i, username)
+    if not found: return
+    uid, name, r = found
+    run("DELETE FROM requests WHERE id=?", uid)
+    await audit(i, f"request deny {name} ({uid}): {reason}")
+    sent = await dm(r["discord_id"], f"🚫 Your {r['level']} clearance request was denied.\nReason: {reason}")
+    await i.followup.send("Denied." + ("" if sent else " ⚠️ The DM could not be sent."), ephemeral=True)
+
+# ---------- Rank watch ----------
+async def rank_watch(uid, name, groups):
+    held = {g["group"]["id"]: g["role"]["name"] for g in groups}
+    for m in run("SELECT id FROM groups_list WHERE kind='federal'"):
+        now = held.get(m["id"], "")  # empty = not in the group
+        old = run("SELECT rank FROM ranks WHERE id=? AND group_id=?", uid, m["id"])
+        run("INSERT INTO ranks VALUES(?,?,?) ON CONFLICT (id, group_id) DO UPDATE SET rank=EXCLUDED.rank", uid, m["id"], now)
+        if old and old[0]["rank"] != now:
+            change = f"{name} ({uid}): {old[0]['rank'] or 'not a member'} → {now or 'left the group'}"
+            await record(bot.user.id, f"rank change {change}")
+            await alert(f"🎖️ Rank change for cleared member {change}")
+
 # ---------- Auto-scan ----------
 @tasks.loop(hours=6)
 async def autoscan():
@@ -584,23 +1125,34 @@ async def autoscan():
     for r in run("UPDATE clearance SET status='EXPIRED' WHERE status='ACTIVE' AND expires>0 "
                  "AND expires<=? RETURNING id,name", now):
         await record(bot.user.id, f"⌛ EXPIRED {r['name']} ({r['id']})")
+    for r in run("SELECT * FROM links"):  # first, so expired roles go without waiting for the scan
+        await sync_member(r["discord_id"], r["roblox_id"])
     for r in run("UPDATE clearance SET warned=1 WHERE status='ACTIVE' AND warned=0 AND expires>0 "
                  "AND expires<=? RETURNING id,name,expires", now + 7 * 86400):
         await record(bot.user.id, f"⏰ {r['name']} ({r['id']}) expires <t:{r['expires']}:R>")
+        for link_row in run("SELECT discord_id FROM links WHERE roblox_id=?", r["id"]):
+            await dm(link_row["discord_id"], f"⏰ Your clearance expires <t:{r['expires']}:R>.")
     rows = run("SELECT id,name FROM clearance WHERE status='ACTIVE' AND (expires=0 OR expires>?)",
                int(time.time()))
     failed = 0
     for r in rows:
         try:
-            blockers = assess(r["id"], await profile(r["id"]))[5]
+            p = await profile(r["id"])
+            await rank_watch(r["id"], r["name"], p["groups"])
+            blockers = assess(r["id"], p)[5]
             if suspend_if_needed(r["id"], blockers):
                 await record(bot.user.id, f"🚨 AUTO-SUSPENDED {r['name']} ({r['id']}): {', '.join(blockers)[:1500]}")
+                await sync_roles(r["id"])
+                await dm_suspended(r["id"])
+                await alert(f"🚨 AUTO-SUSPENDED **{r['name']}**: {', '.join(blockers)}. "
+                            "Review with /bgc, then /clearance reinstate if it's a mistake.")
         except Exception as e:
             failed += 1
             print("autoscan", r["id"], repr(e))
         await asyncio.sleep(5)  # stay under Roblox rate limits
     if failed:
         await record(bot.user.id, f"autoscan could not check {failed} of {len(rows)} clearances")
+        await alert(f"⚠️ Auto-scan could not check {failed} of {len(rows)} clearances.")
 
 @autoscan.before_loop
 async def before_autoscan():
